@@ -9,7 +9,7 @@ import { startNSEPolling } from './lib/nseIndia';
 import { startYahooFinancePolling } from './lib/yahooFinance';
 import { recordTransaction } from './lib/ledger';
 import { Prisma } from '@prisma/client';
-import { HttpError, marketIsOpen, roundMoney, sendError, validateOrderInput } from './lib/trading';
+import { HttpError, assertValidOptionOrder, marketIsOpen, roundMoney, sendError, validateOrderInput } from './lib/trading';
 import { fillOrder, TRIGGER_ORDER_TYPES } from './lib/fillOrder';
 import { startOrderEngine } from './lib/orderEngine';
 import { calculateCharges } from './lib/charges';
@@ -26,9 +26,12 @@ import kycDocumentsRouter from './routes/kycDocuments';
 import { KYC_DOC_LABELS, missingRequiredDocs } from './lib/kycDocuments';
 import { buildContractNote, contractNoteNumber } from './lib/contractNote';
 import {istDateString,istDayRange,loadContractNoteData,sendContractNotesForDate,startContractNoteMailer} from './lib/contractNoteService';
-import { getIndexQuotes, getIndexConstituents } from './lib/indices';
+//import { getCandles, isTimeframe, TIMEFRAMES } from './lib/candles';
+//import { getIndexQuotes, getIndexConstituents, findIndexDef } from './lib/indices';
+
 import { getCandles, isTimeframe, TIMEFRAMES } from './lib/candles';
 import { getIndexQuotes, getIndexConstituents, findIndexDef } from './lib/indices';
+import { getOptionChain, OPTION_INDEX_DEFS, getOrCreateOptionInstrument } from './lib/optionChain';
 
 if (!process.env.JWT_SECRET) {
   console.error('JWT_SECRET is not set. Add it to server/.env before starting the server.');
@@ -259,7 +262,10 @@ app.post('/api/orders', requireAuth, orderLimiter, requireKyc, async (req: AuthR
     // The quote lookup is done before the database transaction so a slow quote can't hold it open.
     const quoteInstrument = await prisma.instrument.findUnique({ where: { id: instrumentId } });
     if (!quoteInstrument) {
-      return res.status(404).json({ error: 'Instrument not found' });
+          return res.status(404).json({ error: 'Instrument not found' });
+    }
+    if (quoteInstrument.type === 'OPTION') {
+      assertValidOptionOrder(quoteInstrument, productType, qty);
     }
 
     let orderPrice: number;
@@ -303,8 +309,7 @@ app.post('/api/orders', requireAuth, orderLimiter, requireKyc, async (req: AuthR
     }
 
     // Charges are taken when the order fills, so a buy must have room for them on top of its value
-    const estimatedCharges = calculateCharges({ direction: type, quantity: qty, price: orderPrice, productType });
-
+    const estimatedCharges = calculateCharges({ direction: type, quantity: qty, price: orderPrice, productType, isOption: quoteInstrument.type === 'OPTION' });
     const result = await prisma.$transaction(
       async (tx) => {
         const instrument = await tx.instrument.findUnique({ where: { id: instrumentId } });
@@ -835,6 +840,7 @@ app.get('/api/instruments/search', requireAuth, async (req: AuthRequest, res: Re
 
     const results = await prisma.instrument.findMany({
       where: {
+        type: { not: 'OPTION' },
         OR: [
           { symbol: { contains: query, mode: 'insensitive' } },
           { name: { contains: query, mode: 'insensitive' } },
@@ -869,7 +875,7 @@ app.get('/api/charges/estimate', requireAuth, (req: AuthRequest, res: Response) 
     return res.status(400).json({ error: 'price must be a positive number' });
   }
 
-  res.json(calculateCharges({ direction, quantity, price, productType }));
+  res.json(calculateCharges({ direction, quantity, price, productType, isOption: req.query.isOption === 'true' }));
 });
 
 app.get('/api/instruments/:instrumentId/quote', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -959,6 +965,57 @@ app.get('/api/market/indices/:indexKey/candles', requireAuth, async (req: AuthRe
     res.json({ key: def.key, name: def.name, timeframe, candles: result.value, stale: result.stale });
   } catch (error) {
     sendError(res, error, 'fetching index candles');
+  }
+});
+
+// Which indices have options, with their lot sizes  (code)
+app.get('/api/options/indices', requireAuth, (req: AuthRequest, res: Response) => {
+  res.json({
+    indices: OPTION_INDEX_DEFS.map((d) => ({ key: d.key, name: d.name, lotSize: d.lotSize })),
+  });
+});
+
+// The option chain for one index, optionally for one expiry date (?expiry=YYYY-MM-DD) (code)
+app.get('/api/options/:indexKey/chain', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const rawKey = req.params.indexKey;
+    if (!rawKey || Array.isArray(rawKey)) {
+      return res.status(400).json({ error: 'Index key is required' });
+    }
+
+    const rawExpiry = req.query.expiry;
+    if (rawExpiry !== undefined && (typeof rawExpiry !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rawExpiry))) {
+      return res.status(400).json({ error: 'expiry must look like 2026-12-08' });
+    }
+
+    res.json(await getOptionChain(rawKey, rawExpiry ?? null));
+  } catch (error) {
+    sendError(res, error, 'fetching the option chain');
+  }
+});
+
+
+// Gets (or creates) the tradable instrument for one contract, so the page can place an order on it
+app.post('/api/options/instrument', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof b.indexKey !== 'string' || b.indexKey.length === 0) {
+      return res.status(400).json({ error: 'indexKey is required' });
+    }
+    if (typeof b.expiry !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(b.expiry)) {
+      return res.status(400).json({ error: 'expiry must look like 2026-12-08' });
+    }
+    if (typeof b.strike !== 'number') {
+      return res.status(400).json({ error: 'strike must be a number' });
+    }
+    if (b.side !== 'CE' && b.side !== 'PE') {
+      return res.status(400).json({ error: 'side must be "CE" or "PE"' });
+    }
+
+    const instrument = await getOrCreateOptionInstrument(b.indexKey, b.expiry, b.strike, b.side);
+    res.json({ id: instrument.id, symbol: instrument.symbol, name: instrument.name, lotSize: instrument.lotSize });
+  } catch (error) {
+    sendError(res, error, 'preparing the option contract');
   }
 });
 

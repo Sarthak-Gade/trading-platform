@@ -77,8 +77,9 @@ export async function fillOrder(orderId: string, opts: FillOptions = {}) {
     const charges = calculateCharges({
       direction: order.type === 'sell' ? 'sell' : 'buy',
       quantity: order.qty,
-      price,
+            price,
       productType: order.productType,
+      isOption: order.instrument.type === 'OPTION',
     });
 
     const createdTrade = await tx.trade.create({

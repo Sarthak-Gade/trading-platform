@@ -22,8 +22,17 @@ export function marketIsOpen(marketState: string | null): boolean {
   return process.env.IGNORE_MARKET_HOURS === 'true' || marketState === 'REGULAR';
 }
 
-export function roundMoney(n: number): number {
-  return Math.round(n * 100) / 100;
+// Rules that only apply to option contracts: no delivery product, and whole lots only
+export function assertValidOptionOrder(instrument: { lotSize: number }, productType: string, qty: number) {
+  if (productType === 'CNC') {
+    throw new HttpError(400, 'Options cannot be bought for delivery. Choose MIS (intraday) or NRML (carry forward).');
+  }
+  if (qty % instrument.lotSize !== 0) {
+    throw new HttpError(400, `Quantity must be a multiple of the lot size (${instrument.lotSize}).`);
+  }
+}
+
+export function roundMoney(n: number): number {  return Math.round(n * 100) / 100;
 }
 
 // Turns a thrown error into the right HTTP response.

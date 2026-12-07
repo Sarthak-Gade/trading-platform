@@ -1,5 +1,6 @@
 import YahooFinance from 'yahoo-finance2';
 import { HttpError } from './trading';
+import { getOptionQuote, parseOptionSymbol } from './optionChain';
 
 const yahooFinance = new YahooFinance();
 
@@ -24,8 +25,10 @@ const inflight = new Map<string, Promise<MarketQuote>>();
 function toYahooSymbol(symbol: string, exchange: string): string {
   return `${symbol}${exchange === 'BSE' ? '.BO' : '.NS'}`;
 }
-
+// code
 export async function getQuote(symbol: string, exchange: string): Promise<MarketQuote> {
+  // Option contracts are priced from the option chain, not from Yahoo
+  if (parseOptionSymbol(symbol)) return getOptionQuote(symbol);
   const yahooSymbol = toYahooSymbol(symbol, exchange);
 
   const cached = cache.get(yahooSymbol);
