@@ -8,10 +8,19 @@ export interface Position {
   netQty: number;
   avgPrice: string;
   realizedPnl: string;
-  instrument: { id: string; symbol: string; name: string };
+  instrument: { id: string; symbol: string; name: string; type?: string; lotSize?: number };
 }
 
-function Positions({ positions, quotes }: { positions: Position[]; quotes: Record<string, Quote> }) {
+interface PositionsProps {
+  positions: Position[];
+  quotes: Record<string, Quote>;
+  // Called when the user clicks Exit on a row. Leave it out to hide the Exit column.
+  onExit?: (position: Position) => void;
+  // The id of the position whose exit order is being sent right now (disables its button)
+  exitingId?: string | null;
+}
+
+function Positions({ positions, quotes, onExit, exitingId }: PositionsProps) {
   if (positions.length === 0) {
     return (
       <div className="empty">
@@ -33,6 +42,7 @@ function Positions({ positions, quotes }: { positions: Position[]; quotes: Recor
             <th className="num">LTP</th>
             <th className="num">Realised P&amp;L</th>
             <th className="num">Unrealised P&amp;L</th>
+            {onExit && <th className="num">Action</th>}
           </tr>
         </thead>
         <tbody>
@@ -55,6 +65,21 @@ function Positions({ positions, quotes }: { positions: Position[]; quotes: Recor
                 <td className="num">{q ? inr(q.price) : '—'}</td>
                 <td className={`num ${tone(realized)}`}>{signedInr(realized)}</td>
                 <td className={`num ${tone(unrealized)}`}>{unrealized !== null ? signedInr(unrealized) : '—'}</td>
+                {onExit && (
+                  <td className="num">
+                    {p.netQty > 0 ? (
+                      <button
+                        className="btn btn-sm btn-danger"
+                        disabled={exitingId === p.id}
+                        onClick={() => onExit(p)}
+                      >
+                        {exitingId === p.id ? 'Exiting…' : 'Exit'}
+                      </button>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
+                )}
               </tr>
             );
           })}

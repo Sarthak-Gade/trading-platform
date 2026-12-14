@@ -12,6 +12,7 @@ import { Prisma } from '@prisma/client';
 import { HttpError, assertValidOptionOrder, marketIsOpen, roundMoney, sendError, validateOrderInput } from './lib/trading';
 import { fillOrder, TRIGGER_ORDER_TYPES } from './lib/fillOrder';
 import { startOrderEngine } from './lib/orderEngine';
+import { settleExpiredOptions, startExpirySettlement } from './lib/expirySettlement';
 import { calculateCharges } from './lib/charges';
 import { getQuote } from './lib/quotes';
 import {
@@ -26,8 +27,6 @@ import kycDocumentsRouter from './routes/kycDocuments';
 import { KYC_DOC_LABELS, missingRequiredDocs } from './lib/kycDocuments';
 import { buildContractNote, contractNoteNumber } from './lib/contractNote';
 import {istDateString,istDayRange,loadContractNoteData,sendContractNotesForDate,startContractNoteMailer} from './lib/contractNoteService';
-//import { getCandles, isTimeframe, TIMEFRAMES } from './lib/candles';
-//import { getIndexQuotes, getIndexConstituents, findIndexDef } from './lib/indices';
 
 import { getCandles, isTimeframe, TIMEFRAMES } from './lib/candles';
 import { getIndexQuotes, getIndexConstituents, findIndexDef } from './lib/indices';
@@ -72,6 +71,19 @@ app.get('/api/me/balance', requireAuth, async (req: AuthRequest, res: Response) 
   res.json(balance);
 });
 
+// Admin: run expiry settlement now. Body (all optional): { "prices": { "NIFTY": 25900 }, "force": true }.
+// "force" settles contracts that have not expired yet and needs "prices" (for testing).
+app.post('/api/admin/options/settle', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const { prices, force } = (req.body ?? {}) as { prices?: Record<string, number>; force?: boolean };
+    if (force === true && (!prices || Object.keys(prices).length === 0)) {
+      throw new HttpError(400, 'Forced settlement needs "prices", for example { "NIFTY": 25900 }');
+    }
+    res.json(await settleExpiredOptions({ ...(prices ? { prices } : {}), force: force === true }));
+  } catch (error) {
+    sendError(res, error, 'Could not settle options');
+  }
+});
 
 app.get('/api/admin/stats', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
   try {
@@ -1629,6 +1641,7 @@ const io = new Server(httpServer, {
 connectToFinnhub(io);
 startYahooFinancePolling(io, ['RELIANCE.NS']);
 startOrderEngine();
+startExpirySettlement();
 startContractNoteMailer();
 
 io.on('connection', (socket) => {

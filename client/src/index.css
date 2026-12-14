@@ -2371,11 +2371,22 @@ select.input option {
    Option chain
    ========================================================================== */
 
-.opt-main {
+.opt-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 350px;
+  gap: 16px;
+  align-items: start;
+}
+.opt-main,
+.opt-side {
   display: flex;
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+}
+.opt-side {
+  position: sticky;
+  top: 80px;
 }
 .opt-summary {
   display: flex;
@@ -2424,9 +2435,85 @@ select.input option {
   border-top: 1px solid var(--blue-400);
   border-bottom: 1px solid var(--blue-400);
 }
+.opt-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
 .opt-price {
   display: inline-block;
   padding: 3px 9px;
+  border-radius: 6px;
   font-weight: 600;
   color: var(--text-strong);
+}
+.opt-price.up {
+  color: var(--green-400);
+}
+.opt-price.down {
+  color: var(--red-400);
+}
+@keyframes opt-flash-up {
+  from {
+    background: rgba(16, 185, 129, 0.55);
+  }
+  to {
+    background: transparent;
+  }
+}
+@keyframes opt-flash-down {
+  from {
+    background: rgba(239, 68, 68, 0.55);
+  }
+  to {
+    background: transparent;
+  }
+}
+.opt-price.flash-up {
+  animation: opt-flash-up 1.2s ease-out;
+}
+.opt-price.flash-down {
+  animation: opt-flash-down 1.2s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .opt-price.flash-up,
+  .opt-price.flash-down {
+    animation: none;
+  }
+}
+
+
+.opt-ltp {
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}
+.opt-ltp:hover {
+  border-color: var(--blue-400);
+  background: var(--blue-soft);
+}
+.opt-ltp.selected {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+}
+@media (max-width: 1100px) {
+  .opt-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .opt-side {
+    position: static;
+  }
+}
+
+.dlg-qty {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.dlg-qty .input {
+  text-align: center;
+  min-width: 0;
 }

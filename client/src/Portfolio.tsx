@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from './context/AuthContext';
 import { apiFetch } from './api';
 import { inr, signedInr, signedPct, tone } from './format';
 import { useQuotes } from './hooks';
+import { useBalance } from './context/BalanceContext';
 import Holdings, { type Holding } from './Holdings';
 import Positions, { type Position } from './Positions';
+import ExitDialog, { type ExitChoice } from './ExitDialog';
 import Icon from './Icon';
 
 function Portfolio() {
@@ -13,7 +15,12 @@ function Portfolio() {
   const [positions, setPositions] = useState<Position[] | null>(null);
   const [error, setError] = useState('');
 
-  useEffect(() => {
+  const { refresh: refreshBalance } = useBalance();
+  const [exitingId, setExitingId] = useState<string | null>(null);
+  const [exitMsg, setExitMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Loads holdings and positions. Also used after an exit to show the new state.
+  const load = useCallback(() => {
     apiFetch('/api/me/holdings', token)
       .then(setHoldings)
       .catch(() => setError('Could not load holdings'));
@@ -21,6 +28,54 @@ function Portfolio() {
       .then(setPositions)
       .catch(() => setError('Could not load positions'));
   }, [token]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // Exit = sell the whole open quantity, in the same product it was bought in.
+  // The dialog lets the user pick market (needs open market) or limit (can wait for the price).
+  const [exitTarget, setExitTarget] = useState<Position | null>(null);
+  const [exitError, setExitError] = useState('');
+
+  function openExit(p: Position) {
+    setExitError('');
+    setExitMsg(null);
+    setExitTarget(p);
+  }
+
+  async function submitExit(p: Position, choice: ExitChoice) {
+    setExitingId(p.id);
+    setExitError('');
+    try {
+      await apiFetch('/api/orders', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          instrumentId: p.instrument.id,
+          type: 'sell',
+          orderType: choice.orderType,
+          productType: p.productType,
+          qty: choice.qty,
+          validity: 'DAY',
+          ...(choice.orderType === 'limit' ? { orderPrice: choice.price } : {}),
+        }),
+      });
+      setExitTarget(null);
+      setExitMsg({
+        ok: true,
+        text:
+          choice.orderType === 'limit'
+            ? `Limit order placed to sell ${choice.qty} of ${p.instrument.symbol}. It sells when the price reaches ${choice.price}. See it under Orders.`
+            : choice.qty === p.netQty ? `Exited ${p.instrument.symbol}.` : `Sold ${choice.qty} of ${p.instrument.symbol}; ${p.netQty - choice.qty} still open.`,
+      });
+      load();
+      void refreshBalance();
+    } catch (e) {
+      setExitError(e instanceof Error ? e.message : 'Could not exit this position');
+    } finally {
+      setExitingId(null);
+    }
+  }
 
   const ids = [...(holdings ?? []), ...(positions ?? [])].map((x) => x.instrument.id);
   const quotes = useQuotes(ids);
@@ -97,10 +152,25 @@ function Portfolio() {
         <div className="card-head">
           <span className="card-title">Positions</span>
         </div>
+        {exitMsg && (
+          <div className={`notice ${exitMsg.ok ? 'notice-success' : 'notice-error'}`} style={{ margin: '8px 16px 0' }}>
+            {exitMsg.text}
+          </div>
+        )}
         <div style={{ paddingTop: 8 }}>
-          {positions ? <Positions positions={positions} quotes={quotes} /> : <div className="empty">Loading…</div>}
+          {positions ? <Positions positions={positions} quotes={quotes} onExit={openExit} exitingId={exitingId} /> : <div className="empty">Loading…</div>}
         </div>
       </div>
+      {exitTarget && (
+        <ExitDialog
+          position={exitTarget}
+          ltp={quotes[exitTarget.instrument.id]?.price ?? null}
+          busy={exitingId === exitTarget.id}
+          error={exitError}
+          onSubmit={(c) => void submitExit(exitTarget, c)}
+          onCancel={() => setExitTarget(null)}
+        />
+      )}
     </div>
   );
 }

@@ -80,8 +80,8 @@ export async function checkPendingOrders(): Promise<number> {
 }
 
 // Cancels a pending order and, for a buy, releases the money it had blocked
-async function closeOrder(orderId: string, reason: string) {
-  await prisma.$transaction(async (tx) => {
+export async function closeOrder(orderId: string, reason: string) {
+    await prisma.$transaction(async (tx) => {
     const order = await tx.order.findUnique({ where: { id: orderId }, include: { instrument: true } });
     if (!order) return;
     const claimed = await tx.order.updateMany({

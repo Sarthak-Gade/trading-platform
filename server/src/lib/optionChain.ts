@@ -4,8 +4,9 @@ import { HttpError } from './trading';
 import prisma from './prisma';
 import type { MarketQuote } from './quotes';
 
-
 const yf = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
+
+// ---------- Which indices have options ----------
 
 export interface OptionIndexDef {
   key: string; // used in the URL and in option symbols
@@ -27,6 +28,8 @@ export const OPTION_INDEX_DEFS: OptionIndexDef[] = [
 export function findOptionIndex(rawKey: string): OptionIndexDef | undefined {
   return OPTION_INDEX_DEFS.find((d) => d.key === rawKey.toUpperCase());
 }
+
+// ---------- Shapes sent to the client ----------
 
 export interface OptionLeg {
   symbol: string; // e.g. NIFTY-09DEC26-26000-CE
@@ -58,6 +61,9 @@ export interface OptionChain {
 }
 
 const STRIKES_EACH_SIDE = 15;
+// How long one reply from NSE (or Yahoo) is shared between all users. Shorter means fresher prices
+// but more requests to them. Do not go much below 2 seconds or NSE may start refusing us.
+const LIVE_CACHE_MS = 3_000;
 const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
 // NIFTY-09DEC26-26000-CE
@@ -69,8 +75,11 @@ export function optionSymbol(key: string, expiry: string, strike: number, side: 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
+
+// ---------- Expiry dates ----------
+
 // Expiry is at 3:30 pm IST, which is 10:00 UTC
-function expiryInstant(expiry: string): number {
+export function expiryInstant(expiry: string): number {
   return Date.parse(`${expiry}T10:00:00Z`);
 }
 
@@ -101,6 +110,8 @@ export function upcomingExpiries(def: OptionIndexDef, now = Date.now()): string[
   }
   return out;
 }
+
+// ---------- Simulated chain (Black-Scholes) ----------
 
 const RISK_FREE = 0.065;
 const BASE_IV = 0.14;
@@ -141,17 +152,18 @@ function simPremium(spot: number, strike: number, expiry: string, side: 'CE' | '
   return round2(Math.round(price / 0.05) * 0.05);
 }
 
-function simulateChain(def: OptionIndexDef, spot: number, expiry: string, expiries: string[]): OptionChain {  const atm = Math.round(spot / def.strikeStep) * def.strikeStep;
+function simulateChain(def: OptionIndexDef, spot: number, expiry: string, expiries: string[]): OptionChain {
+  const atm = Math.round(spot / def.strikeStep) * def.strikeStep;
   const rows: ChainRow[] = [];
 
-    for (let i = -STRIKES_EACH_SIDE; i <= STRIKES_EACH_SIDE; i++) {
+  for (let i = -STRIKES_EACH_SIDE; i <= STRIKES_EACH_SIDE; i++) {
     const strike = atm + i * def.strikeStep;
     const sigma = simSigma(spot, strike);
     // Open interest and volume peak at the money and fade away from it (illustrative numbers)
     const fade = Math.exp(-Math.pow(i / 7, 2));
 
-        const leg = (side: 'CE' | 'PE'): OptionLeg => {
-        const ltp = simPremium(spot, strike, expiry, side);
+    const leg = (side: 'CE' | 'PE'): OptionLeg => {
+      const ltp = simPremium(spot, strike, expiry, side);
       const spread = Math.max(0.05, round2(ltp * 0.004));
       const skew = side === 'CE' ? (i >= 0 ? 1.2 : 0.8) : i <= 0 ? 1.2 : 0.8; // more OI on the OTM side
       return {
@@ -171,12 +183,15 @@ function simulateChain(def: OptionIndexDef, spot: number, expiry: string, expiri
   return { key: def.key, name: def.name, lotSize: def.lotSize, spot, atmStrike: atm, expiry, expiries, source: 'simulated', rows };
 }
 
-const NSE_BASE = 'https://www.nseindia.com';
+// ---------- Real NSE chain (tried first) ----------
+
+// NSE moved from nseindia.com to nseindia.in. Set NSE_BASE_URL in server/.env if it moves again.
+const NSE_BASE = process.env.NSE_BASE_URL ?? 'https://www.nseindia.in';
 const NSE_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
   Accept: 'application/json, text/plain, */*',
   'Accept-Language': 'en-US,en;q=0.9',
-  Referer: 'https://www.nseindia.com/option-chain',
+  Referer: `${NSE_BASE}/option-chain`,
 };
 
 let nseCookie = '';
@@ -198,49 +213,81 @@ interface NseLeg {
   impliedVolatility?: number;
   openInterest?: number;
   totalTradedVolume?: number;
-  bidprice?: number;
-  askPrice?: number;
+  buyPrice1?: number;
+  sellPrice1?: number;
+  underlyingValue?: number;
 }
 interface NseRow {
   strikePrice: number;
-  expiryDate: string; // e.g. 09-Dec-2026
   CE?: NseLeg;
   PE?: NseLeg;
 }
 interface NseChainRaw {
   spot: number;
-  expiries: string[]; // YYYY-MM-DD
-  rows: (NseRow & { expiry: string })[];
+  rows: NseRow[];
 }
 
-// "09-Dec-2026" -> "2026-12-09"
+// "15-Dec-2026" -> "2026-12-15"
 function nseDateToIso(s: string): string {
   const [d = '', mon = '', y = ''] = s.split('-');
   const m = MONTHS.indexOf(mon.toUpperCase()) + 1;
   return `${y}-${String(m).padStart(2, '0')}-${d.padStart(2, '0')}`;
 }
 
-async function fetchNseRaw(nseSymbol: string): Promise<NseChainRaw> {
+// "2026-12-15" -> "15-Dec-2026"
+function isoToNseDate(iso: string): string {
+  const [y = '', m = '1', d = ''] = iso.split('-');
+  const mon = MONTHS[Number(m) - 1] ?? '';
+  return `${d}-${mon.charAt(0)}${mon.slice(1).toLowerCase()}-${y}`;
+}
+
+async function nseGet(path: string): Promise<unknown> {
   const cookie = await nseSessionCookie();
-  const res = await fetch(`${NSE_BASE}/api/option-chain-indices?symbol=${nseSymbol}`, {
+  const res = await fetch(`${NSE_BASE}${path}`, {
     headers: { ...NSE_HEADERS, Cookie: cookie },
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error(`NSE returned HTTP ${res.status}`);
-  const json = (await res.json()) as { records?: { underlyingValue?: number; expiryDates?: string[]; data?: NseRow[] } };
+  return res.json();
+}
+
+// The expiry dates NSE lists for an index (YYYY-MM-DD, nearest first)
+async function fetchNseExpiries(nseSymbol: string): Promise<string[]> {
+  const json = (await nseGet(`/api/option-chain-contract-info?symbol=${nseSymbol}`)) as { expiryDates?: string[] };
+  if (!Array.isArray(json.expiryDates) || json.expiryDates.length === 0) throw new Error('NSE returned no expiry dates');
+  return json.expiryDates.map(nseDateToIso);
+}
+
+// The whole chain for one expiry
+async function fetchNseChain(nseSymbol: string, expiry: string): Promise<NseChainRaw> {
+  const json = (await nseGet(
+    `/api/option-chain-v3?type=Indices&symbol=${nseSymbol}&expiry=${isoToNseDate(expiry)}`
+  )) as { records?: { underlyingValue?: number; data?: NseRow[] } };
   const rec = json.records;
-  if (!rec || !Array.isArray(rec.data) || !rec.expiryDates || typeof rec.underlyingValue !== 'number') {
-    throw new Error('NSE option chain had an unexpected format');
+  if (!rec || !Array.isArray(rec.data) || rec.data.length === 0) throw new Error('NSE option chain had an unexpected format');
+  const spot = rec.underlyingValue ?? rec.data.find((r) => r.CE)?.CE?.underlyingValue;
+  if (typeof spot !== 'number' || !(spot > 0)) throw new Error('NSE option chain had no index level');
+  return { spot, rows: rec.data };
+}
+
+// Expiry dates from NSE, or null when NSE cannot be reached right now
+async function nseExpiryList(def: OptionIndexDef): Promise<string[] | null> {
+  if (!def.nseSymbol || Date.now() < nseBlockedUntil) return null;
+  try {
+    const { value } = await cached('nseOptionExpiries', def.key, 5 * 60_000, () => fetchNseExpiries(def.nseSymbol as string));
+    return value;
+  } catch (error) {
+    nseBlockedUntil = Date.now() + 5 * 60_000;
+    console.warn(`[options] NSE expiry list unavailable for ${def.key}, using the simulated chain:`, error instanceof Error ? error.message : error);
+    return null;
   }
-  return {
-    spot: rec.underlyingValue,
-    expiries: rec.expiryDates.map(nseDateToIso),
-    rows: rec.data.map((r) => ({ ...r, expiry: nseDateToIso(r.expiryDate) })),
-  };
 }
 
 function legFromNse(key: string, expiry: string, strike: number, side: 'CE' | 'PE', l: NseLeg | undefined): OptionLeg {
-  const ltp = l?.lastPrice ?? 0;
+  const bid = l?.buyPrice1 ?? 0;
+  const ask = l?.sellPrice1 ?? 0;
+  // A contract that has not traded today has a last price of 0: show the middle of the bid and ask instead
+  const ltp = l?.lastPrice && l.lastPrice > 0 ? l.lastPrice : bid > 0 && ask > 0 ? round2((bid + ask) / 2) : 0;
   return {
     symbol: optionSymbol(key, expiry, strike, side),
     ltp,
@@ -248,20 +295,20 @@ function legFromNse(key: string, expiry: string, strike: number, side: 'CE' | 'P
     iv: round2(l?.impliedVolatility ?? 0),
     oi: l?.openInterest ?? 0,
     volume: l?.totalTradedVolume ?? 0,
-    bid: l?.bidprice ?? 0,
-    ask: l?.askPrice ?? 0,
+    bid,
+    ask,
   };
 }
 
 async function tryNseChain(def: OptionIndexDef, wantedExpiry: string | null): Promise<OptionChain | null> {
-  if (!def.nseSymbol || Date.now() < nseBlockedUntil) return null;
+  const expiries = await nseExpiryList(def);
+  if (!expiries || expiries.length === 0 || !def.nseSymbol) return null;
+  const nseSymbol = def.nseSymbol;
+
   try {
-    const { value: raw } = await cached('nseOptionRaw', def.key, 15_000, () => fetchNseRaw(def.nseSymbol as string));
-    const expiry = wantedExpiry && raw.expiries.includes(wantedExpiry) ? wantedExpiry : raw.expiries[0];
-    if (!expiry) throw new Error('NSE option chain had no expiry dates');
-    const wanted = raw.rows
-      .filter((r) => r.expiry === expiry && r.CE && r.PE)
-      .sort((a, b) => a.strikePrice - b.strikePrice);
+    const expiry = wantedExpiry && expiries.includes(wantedExpiry) ? wantedExpiry : (expiries[0] as string);
+    const { value: raw } = await cached('nseOptionRaw', `${def.key}|${expiry}`, LIVE_CACHE_MS, () => fetchNseChain(nseSymbol, expiry));
+    const wanted = raw.rows.filter((r) => r.CE && r.PE).sort((a, b) => a.strikePrice - b.strikePrice);
     if (wanted.length === 0) throw new Error('NSE chain had no rows for this expiry');
 
     // Keep only the strikes around the spot
@@ -283,7 +330,7 @@ async function tryNseChain(def: OptionIndexDef, wantedExpiry: string | null): Pr
       spot: raw.spot,
       atmStrike: wanted[atmIndex]?.strikePrice ?? raw.spot,
       expiry,
-      expiries: raw.expiries.slice(0, 5),
+      expiries: expiries.slice(0, 5),
       source: 'nse',
       rows: slice.map((r) => ({
         strike: r.strikePrice,
@@ -298,13 +345,15 @@ async function tryNseChain(def: OptionIndexDef, wantedExpiry: string | null): Pr
   }
 }
 
+// ---------- Public entry point ----------
+
 interface IndexSpot {
   price: number;
   marketState: string | null;
 }
 
 async function getIndexSpot(def: OptionIndexDef): Promise<IndexSpot> {
-  const { value } = await cached('optionSpot', 'all', 10_000, async () => {
+  const { value } = await cached('optionSpot', 'all', LIVE_CACHE_MS, async () => {
     const raw = await yf.quote(OPTION_INDEX_DEFS.map((d) => d.yahoo));
     const list = Array.isArray(raw) ? raw : [raw];
     const map: Record<string, IndexSpot> = {};
@@ -338,7 +387,6 @@ export async function getOptionChain(rawKey: string, wantedExpiry: string | null
   return simulateChain(def, spot, expiry, expiries);
 }
 
-
 // ---------- One contract: its symbol, its price, its instrument row ----------
 
 export interface ParsedOption {
@@ -360,13 +408,15 @@ export function parseOptionSymbol(symbol: string): ParsedOption | null {
   return { def, expiry, strike: Number(strikeText), side: side as 'CE' | 'PE' };
 }
 
-
 // The live NSE premium of one contract, or null when NSE has no usable price for it
 async function nseContractPrice(p: ParsedOption): Promise<number | null> {
-  if (!p.def.nseSymbol || Date.now() < nseBlockedUntil) return null;
+  const nseSymbol = p.def.nseSymbol;
+  if (!nseSymbol) return null;
+  const expiries = await nseExpiryList(p.def);
+  if (!expiries || !expiries.includes(p.expiry)) return null;
   try {
-    const { value: raw } = await cached('nseOptionRaw', p.def.key, 15_000, () => fetchNseRaw(p.def.nseSymbol as string));
-    const row = raw.rows.find((r) => r.expiry === p.expiry && r.strikePrice === p.strike);
+    const { value: raw } = await cached('nseOptionRaw', `${p.def.key}|${p.expiry}`, LIVE_CACHE_MS, () => fetchNseChain(nseSymbol, p.expiry));
+    const row = raw.rows.find((r) => r.strikePrice === p.strike);
     const price = (p.side === 'CE' ? row?.CE : row?.PE)?.lastPrice;
     return typeof price === 'number' && price > 0 ? price : null;
   } catch {
@@ -374,7 +424,6 @@ async function nseContractPrice(p: ParsedOption): Promise<number | null> {
     return null;
   }
 }
-
 
 // Plugs into getQuote() so orders, the price watcher and the quote endpoint all work for options
 export async function getOptionQuote(symbol: string): Promise<MarketQuote> {
@@ -398,12 +447,12 @@ export async function getOptionQuote(symbol: string): Promise<MarketQuote> {
   };
 }
 
-
 // Finds the tradable instrument for a contract, creating it the first time anyone trades it
 export async function getOrCreateOptionInstrument(rawKey: string, expiry: string, strike: number, side: 'CE' | 'PE') {
   const def = findOptionIndex(rawKey);
   if (!def) throw new HttpError(404, 'Options are not available for this index');
-  if (!upcomingExpiries(def).includes(expiry)) throw new HttpError(400, 'That expiry date is not available');
+  const available = ((await nseExpiryList(def)) ?? upcomingExpiries(def)).slice(0, 5);
+  if (!available.includes(expiry)) throw new HttpError(400, 'That expiry date is not available');
   if (!Number.isInteger(strike) || strike <= 0 || strike % def.strikeStep !== 0) {
     throw new HttpError(400, `Strike must be a multiple of ${def.strikeStep}`);
   }
@@ -425,3 +474,22 @@ export async function getOrCreateOptionInstrument(rawKey: string, expiry: string
   });
 }
 
+
+// The official settlement level of an index on an expiry date: its closing value that day.
+// Returns null when Yahoo has no daily candle for that date yet (the caller tries again later).
+export async function getIndexCloseOn(def: OptionIndexDef, expiry: string): Promise<number | null> {
+  const day = Date.parse(`${expiry}T00:00:00Z`);
+  const result = await yf.chart(def.yahoo, {
+    period1: new Date(day - 24 * 3600_000),
+    period2: new Date(day + 2 * 24 * 3600_000),
+    interval: '1d',
+  });
+  const IST_MS = 5.5 * 3600_000;
+  for (const q of result.quotes) {
+    if (typeof q.close !== 'number' || !Number.isFinite(q.close)) continue;
+    // The candle's date, as an Indian calendar date
+    const candleDay = new Date(new Date(q.date).getTime() + IST_MS).toISOString().slice(0, 10);
+    if (candleDay === expiry) return q.close;
+  }
+  return null;
+}
