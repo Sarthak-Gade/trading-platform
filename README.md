@@ -294,4 +294,4 @@ Open an issue to discuss a change before sending a pull request. Keep to the exi
 
 Prices and candles come from Yahoo Finance, index member lists and option data from NSE, and optional real-time prices from Finnhub. These belong to their owners and may be delayed or change without notice. TradeSim is for education only and is not investment advice.
 
-License: TODO (add a LICENSE file and name it here).
+License: ...
